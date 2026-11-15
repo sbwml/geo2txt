@@ -26,8 +26,22 @@
 #endif
 
 #define OUT_BUF_SZ 65536
-#define TARGET_NAME_MAX 64
+#define TARGET_NAME_MAX 128
+#define TARGET_TAG_MAX 64
+#define ATTR_NAME_MAX 32
+#define TARGET_ATTRS_MAX 8
 #define TARGETS_STATIC_MAX 32
+
+struct target {
+    char name[TARGET_NAME_MAX];
+    size_t len;
+    char tag[TARGET_TAG_MAX];
+    size_t tag_len;
+    char attrs[TARGET_ATTRS_MAX][ATTR_NAME_MAX];
+    size_t attr_lens[TARGET_ATTRS_MAX];
+    size_t nr_attrs;
+    bool matched;
+};
 
 struct out_buf {
     FILE *fp;
@@ -180,12 +194,13 @@ static int inspect_entry(struct slice entry, struct slice *code, size_t *count) 
     return has_code ? 0 : -1;
 }
 
-static int write_domain(struct slice s, struct out_buf *out) {
+static int write_domain(struct slice s, struct out_buf *out, const struct target *tgt) {
     const uint8_t *p = s.p;
     const uint8_t *end = s.p + s.len;
     int64_t type = 0;
     struct slice val = {0};
     bool has_val = false;
+    bool matched_attr = false;
 
     while (p < end) {
         uint64_t tag;
@@ -203,6 +218,42 @@ static int write_domain(struct slice s, struct out_buf *out) {
             if (pb_bytes(&p, end, &val) != 0)
                 break;
             has_val = true;
+        } else if (fnum == 3 && wtype == 2) {
+            if (tgt && tgt->nr_attrs > 0 && !matched_attr) {
+                struct slice attr_slice;
+                if (pb_bytes(&p, end, &attr_slice) != 0)
+                    break;
+                const uint8_t *ap = attr_slice.p;
+                const uint8_t *aend = attr_slice.p + attr_slice.len;
+                while (ap < aend) {
+                    uint64_t atag;
+                    if (pb_varint(&ap, aend, &atag) != 0)
+                        break;
+                    uint32_t afnum = (uint32_t)(atag >> 3);
+                    uint32_t awtype = (uint32_t)(atag & 7);
+
+                    if (afnum == 1 && awtype == 2) {
+                        struct slice key_slice;
+                        if (pb_bytes(&ap, aend, &key_slice) != 0)
+                            break;
+                        for (size_t k = 0; k < tgt->nr_attrs; k++) {
+                            if (key_slice.len == tgt->attr_lens[k] &&
+                                !strncasecmp((const char *)key_slice.p, tgt->attrs[k], key_slice.len)) {
+                                matched_attr = true;
+                                break;
+                            }
+                        }
+                        if (matched_attr)
+                            break;
+                    } else {
+                        if (pb_skip(awtype, &ap, aend) != 0)
+                            break;
+                    }
+                }
+            } else {
+                if (pb_skip(wtype, &p, end) != 0)
+                    break;
+            }
         } else {
             if (pb_skip(wtype, &p, end) != 0)
                 break;
@@ -210,6 +261,9 @@ static int write_domain(struct slice s, struct out_buf *out) {
     }
 
     if (!has_val || val.len == 0)
+        return 0;
+
+    if (tgt && tgt->nr_attrs > 0 && !matched_attr)
         return 0;
 
     const char *prefix = "domain:";
@@ -228,7 +282,7 @@ static int write_domain(struct slice s, struct out_buf *out) {
     return 1;
 }
 
-static size_t parse_geosite_entry(struct slice entry, struct out_buf *out) {
+static size_t parse_geosite_entry(struct slice entry, struct out_buf *out, const struct target *tgt) {
     const uint8_t *p = entry.p;
     const uint8_t *end = entry.p + entry.len;
     size_t count = 0;
@@ -244,7 +298,7 @@ static size_t parse_geosite_entry(struct slice entry, struct out_buf *out) {
             struct slice item;
             if (pb_bytes(&p, end, &item) != 0)
                 break;
-            if (write_domain(item, out))
+            if (write_domain(item, out, tgt))
                 count++;
         } else {
             if (pb_skip(wtype, &p, end) != 0)
@@ -370,12 +424,6 @@ static int mkdir_p(const char *path, mode_t mode) {
     return 0;
 }
 
-struct target {
-    char name[TARGET_NAME_MAX];
-    size_t len;
-    bool matched;
-};
-
 struct opts {
     const char *subcmd;
     const char *file;
@@ -425,16 +473,6 @@ static void add_target(struct opts *opts, const char *raw) {
         if (len >= TARGET_NAME_MAX)
             len = TARGET_NAME_MAX - 1;
 
-        bool dup = false;
-        for (size_t i = 0; i < opts->nr_targets; i++) {
-            if (opts->targets[i].len == len && !strncasecmp(opts->targets[i].name, start, len)) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup)
-            continue;
-
         if (opts->nr_targets >= opts->cap_targets) {
             size_t ncap = opts->cap_targets * 2;
             struct target *t;
@@ -454,26 +492,80 @@ static void add_target(struct opts *opts, const char *raw) {
         }
 
         struct target *tgt = &opts->targets[opts->nr_targets];
+        memset(tgt, 0, sizeof(*tgt));
         for (size_t i = 0; i < len; i++)
             tgt->name[i] = (char)tolower((unsigned char)start[i]);
         tgt->name[len] = '\0';
         tgt->len = len;
         tgt->matched = false;
+
+        const char *at = memchr(tgt->name, '@', tgt->len);
+        if (at && opts->subcmd && strcmp(opts->subcmd, "geosite") == 0) {
+            tgt->tag_len = (size_t)(at - tgt->name);
+            if (tgt->tag_len >= sizeof(tgt->tag))
+                tgt->tag_len = sizeof(tgt->tag) - 1;
+            memcpy(tgt->tag, tgt->name, tgt->tag_len);
+            tgt->tag[tgt->tag_len] = '\0';
+
+            const char *cur = at + 1;
+            const char *name_end = tgt->name + tgt->len;
+            while (cur < name_end && tgt->nr_attrs < TARGET_ATTRS_MAX) {
+                const char *next_at = memchr(cur, '@', (size_t)(name_end - cur));
+                const char *seg_end = next_at ? next_at : name_end;
+                size_t seg_len = (size_t)(seg_end - cur);
+                if (seg_len > 0) {
+                    if (seg_len >= ATTR_NAME_MAX)
+                        seg_len = ATTR_NAME_MAX - 1;
+                    bool attr_dup = false;
+                    for (size_t a = 0; a < tgt->nr_attrs; a++) {
+                        if (tgt->attr_lens[a] == seg_len && !memcmp(tgt->attrs[a], cur, seg_len)) {
+                            attr_dup = true;
+                            break;
+                        }
+                    }
+                    if (!attr_dup) {
+                        memcpy(tgt->attrs[tgt->nr_attrs], cur, seg_len);
+                        tgt->attrs[tgt->nr_attrs][seg_len] = '\0';
+                        tgt->attr_lens[tgt->nr_attrs] = seg_len;
+                        tgt->nr_attrs++;
+                    }
+                }
+                if (!next_at)
+                    break;
+                cur = next_at + 1;
+            }
+
+            char *out_p = tgt->name;
+            memcpy(out_p, tgt->tag, tgt->tag_len);
+            out_p += tgt->tag_len;
+            for (size_t a = 0; a < tgt->nr_attrs; a++) {
+                *out_p++ = '@';
+                memcpy(out_p, tgt->attrs[a], tgt->attr_lens[a]);
+                out_p += tgt->attr_lens[a];
+            }
+            *out_p = '\0';
+            tgt->len = (size_t)(out_p - tgt->name);
+        } else {
+            tgt->tag_len = tgt->len;
+            if (tgt->tag_len >= sizeof(tgt->tag))
+                tgt->tag_len = sizeof(tgt->tag) - 1;
+            memcpy(tgt->tag, tgt->name, tgt->tag_len);
+            tgt->tag[tgt->tag_len] = '\0';
+            tgt->nr_attrs = 0;
+        }
+
+        bool dup = false;
+        for (size_t i = 0; i < opts->nr_targets; i++) {
+            if (opts->targets[i].len == tgt->len && !strcmp(opts->targets[i].name, tgt->name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+
         opts->nr_targets++;
     }
-}
-
-static inline bool should_export(struct opts *opts, struct slice code) {
-    if (opts->export_all)
-        return true;
-    for (size_t i = 0; i < opts->nr_targets; i++) {
-        if (opts->targets[i].len == code.len &&
-            !strncasecmp(opts->targets[i].name, (const char *)code.p, code.len)) {
-            opts->targets[i].matched = true;
-            return true;
-        }
-    }
-    return false;
 }
 
 struct seen_cat {
@@ -502,6 +594,53 @@ static bool is_first_open(struct seen_cat **seen, size_t *cnt, size_t *cap, cons
     return true;
 }
 
+static int export_entry(struct opts *opts, struct slice entry, const char *name,
+                        const struct target *tgt, bool is_geosite,
+                        struct seen_cat **seen, size_t *nr_seen, size_t *cap_seen,
+                        struct out_buf *stdout_ob) {
+    if (opts->out_dir && opts->out_dir[0]) {
+        char path[1024];
+        size_t dlen = strlen(opts->out_dir);
+        while (dlen > 0 && (opts->out_dir[dlen - 1] == '/' || opts->out_dir[dlen - 1] == '\\'))
+            dlen--;
+
+        int n = snprintf(path, sizeof(path), "%.*s/%s_%s.txt",
+                         (int)dlen, opts->out_dir, opts->subcmd, name);
+        if (n < 0 || (size_t)n >= sizeof(path)) {
+            fprintf(stderr, "geo2txt: output path too long: %s_%s.txt\n",
+                    opts->subcmd, name);
+            return -1;
+        }
+
+        const char *fmode = is_first_open(seen, nr_seen, cap_seen, name) ? "wb" : "ab";
+        FILE *fp = fopen(path, fmode);
+        if (!fp) {
+            fprintf(stderr, "geo2txt: open %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+
+        struct out_buf f_ob = { .fp = fp };
+        if (is_geosite)
+            parse_geosite_entry(entry, &f_ob, tgt);
+        else
+            parse_geoip_entry(entry, &f_ob);
+
+        buf_flush(&f_ob);
+        fclose(fp);
+    } else {
+        if (opts->export_all || opts->nr_targets > 1) {
+            buf_puts(stdout_ob, "# Category: ");
+            buf_puts(stdout_ob, name);
+            buf_putc(stdout_ob, '\n');
+        }
+        if (is_geosite)
+            parse_geosite_entry(entry, stdout_ob, tgt);
+        else
+            parse_geoip_entry(entry, stdout_ob);
+    }
+    return 0;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "geo2txt %s - geosite & geoip unpacking CLI tool\n\n"
@@ -509,6 +648,7 @@ static void usage(const char *prog) {
         "options:\n"
         "  -f, --file <path>     Input .dat file path (required)\n"
         "  -e, --export <name>   Export category (repeatable or comma-separated, or 'all')\n"
+        "                        Supports 'tag[@attr]' for geosite (e.g. steam@cn)\n"
         "  -o, --out <dir>       Output directory (default: stdout)\n"
         "  -v, --verbose         Print memory and timing statistics\n"
         "  -V, --version         Show version information\n"
@@ -516,8 +656,9 @@ static void usage(const char *prog) {
         "examples:\n"
         "  %s geosite -f geosite.dat\n"
         "  %s geosite -f geosite.dat -e cn,apple\n"
+        "  %s geosite -f geosite.dat -e steam@cn\n"
         "  %s geoip -f geoip.dat -e all -o ./rules\n",
-        VERSION, prog, prog, prog, prog);
+        VERSION, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -713,52 +854,26 @@ int main(int argc, char **argv) {
                 }
                 struct slice code;
                 if (inspect_entry(entry, &code, NULL) == 0 && code.len > 0) {
-                    if (should_export(&opts, code)) {
-                        char lower[256];
+                    if (opts.export_all) {
+                        char lower[TARGET_NAME_MAX];
                         size_t clen = code.len < sizeof(lower) - 1 ? code.len : sizeof(lower) - 1;
                         for (size_t i = 0; i < clen; i++)
                             lower[i] = (char)tolower((unsigned char)code.p[i]);
                         lower[clen] = '\0';
 
-                        if (opts.out_dir && opts.out_dir[0]) {
-                            char path[1024];
-                            size_t dlen = strlen(opts.out_dir);
-                            while (dlen > 0 && (opts.out_dir[dlen - 1] == '/' || opts.out_dir[dlen - 1] == '\\'))
-                                dlen--;
-
-                            int n = snprintf(path, sizeof(path), "%.*s/%s_%s.txt",
-                                             (int)dlen, opts.out_dir, opts.subcmd, lower);
-                            if (n < 0 || (size_t)n >= sizeof(path)) {
-                                fprintf(stderr, "geo2txt: output path too long: %s_%s.txt\n",
-                                        opts.subcmd, lower);
-                                goto out;
+                        if (export_entry(&opts, entry, lower, NULL, is_geosite,
+                                         &seen_cats, &nr_seen, &cap_seen, &ob) != 0)
+                            goto out;
+                    } else {
+                        for (size_t t = 0; t < opts.nr_targets; t++) {
+                            struct target *tgt = &opts.targets[t];
+                            if (tgt->tag_len == code.len &&
+                                !strncasecmp(tgt->tag, (const char *)code.p, code.len)) {
+                                tgt->matched = true;
+                                if (export_entry(&opts, entry, tgt->name, tgt, is_geosite,
+                                                 &seen_cats, &nr_seen, &cap_seen, &ob) != 0)
+                                    goto out;
                             }
-
-                            const char *fmode = is_first_open(&seen_cats, &nr_seen, &cap_seen, lower) ? "wb" : "ab";
-                            FILE *fp = fopen(path, fmode);
-                            if (!fp) {
-                                fprintf(stderr, "geo2txt: open %s: %s\n", path, strerror(errno));
-                                goto out;
-                            }
-
-                            struct out_buf f_ob = { .fp = fp };
-                            if (is_geosite)
-                                parse_geosite_entry(entry, &f_ob);
-                            else
-                                parse_geoip_entry(entry, &f_ob);
-
-                            buf_flush(&f_ob);
-                            fclose(fp);
-                        } else {
-                            if (opts.export_all || opts.nr_targets > 1) {
-                                buf_puts(&ob, "# Category: ");
-                                buf_write(&ob, code.p, code.len);
-                                buf_putc(&ob, '\n');
-                            }
-                            if (is_geosite)
-                                parse_geosite_entry(entry, &ob);
-                            else
-                                parse_geoip_entry(entry, &ob);
                         }
                     }
                 }

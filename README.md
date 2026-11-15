@@ -14,6 +14,7 @@ geo2txt <geosite|geoip> -f <dat文件路径> [选项]
 - `-e, --export`：指定要导出的类别。
   - 支持多次使用：`-e cn -e apple`
   - 支持逗号分隔：`-e cn,apple`
+  - 支持属性过滤（geosite）：`-e steam@cn`
   - 支持全部导出：`-e all`
   - 若不传 `-e`，则只列出文件内包含的所有类别名称及规则数量。
 - `-o, --out`：指定输出目录。若指定，则按类别独立导出为 `geosite_<name>.txt` 或 `geoip_<name>.txt` 文件；若未指定，默认输出到终端（stdout）。
@@ -27,6 +28,9 @@ geo2txt <geosite|geoip> -f <dat文件路径> [选项]
 
 # 导出 geosite 的 cn 和 apple 规则到终端
 ./geo2txt geosite -f geosite.dat -e cn -e apple
+
+# 导出 geosite 包含属性的特定规则（如 steam@cn）
+./geo2txt geosite -f geosite.dat -e steam@cn
 
 # 导出 geoip 的 cn 和 us 规则到指定目录
 ./geo2txt geoip -f geoip.dat -e cn,us -o ./output

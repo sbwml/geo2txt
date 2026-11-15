@@ -1,4 +1,4 @@
-VERSION ?= 1.0.0
+VERSION ?= 1.0.1
 CC ?= gcc
 CFLAGS ?= -O3 -Wall -Wextra -std=c99 -pedantic -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -DVERSION=\"$(VERSION)\"
 LDFLAGS ?=
