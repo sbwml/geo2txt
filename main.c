@@ -40,7 +40,7 @@ struct target {
     char attrs[TARGET_ATTRS_MAX][ATTR_NAME_MAX];
     size_t attr_lens[TARGET_ATTRS_MAX];
     size_t nr_attrs;
-    bool matched;
+    size_t count;
 };
 
 struct out_buf {
@@ -497,7 +497,6 @@ static void add_target(struct opts *opts, const char *raw) {
             tgt->name[i] = (char)tolower((unsigned char)start[i]);
         tgt->name[len] = '\0';
         tgt->len = len;
-        tgt->matched = false;
 
         const char *at = memchr(tgt->name, '@', tgt->len);
         if (at && opts->subcmd && strcmp(opts->subcmd, "geosite") == 0) {
@@ -594,10 +593,11 @@ static bool is_first_open(struct seen_cat **seen, size_t *cnt, size_t *cap, cons
     return true;
 }
 
-static int export_entry(struct opts *opts, struct slice entry, const char *name,
-                        const struct target *tgt, bool is_geosite,
-                        struct seen_cat **seen, size_t *nr_seen, size_t *cap_seen,
-                        struct out_buf *stdout_ob) {
+static size_t export_entry(struct opts *opts, struct slice entry, const char *name,
+                           const struct target *tgt, bool is_geosite,
+                           struct seen_cat **seen, size_t *nr_seen, size_t *cap_seen,
+                           struct out_buf *stdout_ob) {
+    size_t cnt = 0;
     if (opts->out_dir && opts->out_dir[0]) {
         char path[1024];
         size_t dlen = strlen(opts->out_dir);
@@ -609,36 +609,40 @@ static int export_entry(struct opts *opts, struct slice entry, const char *name,
         if (n < 0 || (size_t)n >= sizeof(path)) {
             fprintf(stderr, "geo2txt: output path too long: %s_%s.txt\n",
                     opts->subcmd, name);
-            return -1;
+            return 0;
         }
 
         const char *fmode = is_first_open(seen, nr_seen, cap_seen, name) ? "wb" : "ab";
         FILE *fp = fopen(path, fmode);
         if (!fp) {
             fprintf(stderr, "geo2txt: open %s: %s\n", path, strerror(errno));
-            return -1;
+            return 0;
         }
 
         struct out_buf f_ob = { .fp = fp };
         if (is_geosite)
-            parse_geosite_entry(entry, &f_ob, tgt);
+            cnt = parse_geosite_entry(entry, &f_ob, tgt);
         else
-            parse_geoip_entry(entry, &f_ob);
+            cnt = parse_geoip_entry(entry, &f_ob);
 
         buf_flush(&f_ob);
         fclose(fp);
     } else {
+        size_t prev_len = stdout_ob->len;
         if (opts->export_all || opts->nr_targets > 1) {
             buf_puts(stdout_ob, "# Category: ");
             buf_puts(stdout_ob, name);
             buf_putc(stdout_ob, '\n');
         }
         if (is_geosite)
-            parse_geosite_entry(entry, stdout_ob, tgt);
+            cnt = parse_geosite_entry(entry, stdout_ob, tgt);
         else
-            parse_geoip_entry(entry, stdout_ob);
+            cnt = parse_geoip_entry(entry, stdout_ob);
+
+        if (cnt == 0 && (opts->export_all || opts->nr_targets > 1))
+            stdout_ob->len = prev_len;
     }
-    return 0;
+    return cnt;
 }
 
 static void usage(const char *prog) {
@@ -827,6 +831,7 @@ int main(int argc, char **argv) {
             }
         }
         buf_flush(&ob);
+        rc = 0;
     } else {
         if (opts.out_dir && opts.out_dir[0]) {
             if (mkdir_p(opts.out_dir, 0755) != 0) {
@@ -861,18 +866,15 @@ int main(int argc, char **argv) {
                             lower[i] = (char)tolower((unsigned char)code.p[i]);
                         lower[clen] = '\0';
 
-                        if (export_entry(&opts, entry, lower, NULL, is_geosite,
-                                         &seen_cats, &nr_seen, &cap_seen, &ob) != 0)
-                            goto out;
+                        (void)export_entry(&opts, entry, lower, NULL, is_geosite,
+                                           &seen_cats, &nr_seen, &cap_seen, &ob);
                     } else {
                         for (size_t t = 0; t < opts.nr_targets; t++) {
                             struct target *tgt = &opts.targets[t];
                             if (tgt->tag_len == code.len &&
                                 !strncasecmp(tgt->tag, (const char *)code.p, code.len)) {
-                                tgt->matched = true;
-                                if (export_entry(&opts, entry, tgt->name, tgt, is_geosite,
-                                                 &seen_cats, &nr_seen, &cap_seen, &ob) != 0)
-                                    goto out;
+                                tgt->count += export_entry(&opts, entry, tgt->name, tgt, is_geosite,
+                                                           &seen_cats, &nr_seen, &cap_seen, &ob);
                             }
                         }
                     }
@@ -886,14 +888,24 @@ int main(int argc, char **argv) {
         if (!opts.out_dir || !opts.out_dir[0])
             buf_flush(&ob);
 
+        rc = 0;
         for (size_t i = 0; i < opts.nr_targets; i++) {
-            if (!opts.targets[i].matched)
-                fprintf(stderr, "geo2txt: warning: category '%s' not found in %s\n",
+            if (opts.targets[i].count == 0) {
+                fprintf(stderr, "geo2txt: category '%s' not found in %s\n",
                         opts.targets[i].name, opts.file);
+                rc = 1;
+                if (opts.out_dir && opts.out_dir[0]) {
+                    char path[1024];
+                    size_t dlen = strlen(opts.out_dir);
+                    while (dlen > 0 && (opts.out_dir[dlen - 1] == '/' || opts.out_dir[dlen - 1] == '\\'))
+                        dlen--;
+                    snprintf(path, sizeof(path), "%.*s/%s_%s.txt",
+                             (int)dlen, opts.out_dir, opts.subcmd, opts.targets[i].name);
+                    unlink(path);
+                }
+            }
         }
     }
-
-    rc = 0;
 
 out:
     if (map != MAP_FAILED)
